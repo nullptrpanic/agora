@@ -195,13 +195,14 @@ impl Agent for CodexAgent {
         let mut command_output = DeleteSessionCommandOutput::default();
         let outcome = command.run(&mut command_output).await?;
         if outcome.exit_code() != 0 {
-            if missing_session_message(&command_output.message()) {
+            let message = command_output.message();
+            if missing_session_message(&message, session_id) {
                 return Ok(DeleteSessionOutcome::Deleted);
             }
             bail!(
                 "codex delete session failed exit_code={} output={}",
                 outcome.exit_code(),
-                command_output.message()
+                message
             );
         }
         Ok(DeleteSessionOutcome::Deleted)
@@ -210,23 +211,29 @@ impl Agent for CodexAgent {
 
 #[derive(Default)]
 struct DeleteSessionCommandOutput {
-    output: Vec<u8>,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
 }
 
 impl DeleteSessionCommandOutput {
     fn message(&self) -> String {
-        String::from_utf8_lossy(&self.output).trim().to_string()
+        let stdout = String::from_utf8_lossy(&self.stdout);
+        let stderr = String::from_utf8_lossy(&self.stderr);
+        match (stdout.trim(), stderr.trim()) {
+            ("", message) | (message, "") => message.to_owned(),
+            (stdout, stderr) => format!("{stdout}\n{stderr}"),
+        }
     }
 }
 
 impl CommandOutput for DeleteSessionCommandOutput {
     async fn stdout(&mut self, chunk: &[u8]) -> Result<()> {
-        self.output.extend_from_slice(chunk);
+        self.stdout.extend_from_slice(chunk);
         Ok(())
     }
 
     async fn stderr(&mut self, chunk: &[u8]) -> Result<()> {
-        self.output.extend_from_slice(chunk);
+        self.stderr.extend_from_slice(chunk);
         Ok(())
     }
 }
@@ -709,11 +716,66 @@ fn missing_resume_session_message(message: &str) -> bool {
     })
 }
 
-fn missing_session_message(message: &str) -> bool {
-    let message = message.to_ascii_lowercase();
-    message.contains("no rollout found for thread id")
-        || message.contains("session not found")
-        || message.contains("thread not found")
+fn missing_session_message(message: &str, session_id: &str) -> bool {
+    let mut diagnostics = message.lines().map(str::trim).filter(|line| {
+        !line.is_empty()
+            && !line
+                .get(..8)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("warning:"))
+    });
+    let Some(mut diagnostic) = diagnostics.next() else {
+        return false;
+    };
+    if diagnostics.next().is_some() {
+        return false;
+    }
+
+    for prefix in ["error: ", "thread/delete failed: "] {
+        if let Some((label, rest)) = diagnostic.split_at_checked(prefix.len())
+            && label.eq_ignore_ascii_case(prefix)
+        {
+            diagnostic = rest;
+        }
+    }
+    if diagnostic.eq_ignore_ascii_case("session not found")
+        || diagnostic.eq_ignore_ascii_case("thread not found")
+    {
+        return true;
+    }
+    diagnostic.strip_suffix(session_id).is_some_and(|label| {
+        [
+            "no rollout found for thread id ",
+            "session not found: ",
+            "thread not found: ",
+        ]
+        .iter()
+        .any(|expected| label.eq_ignore_ascii_case(expected))
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn delete_diagnostics_require_one_missing_session_result_for_the_attempted_id() {
+    assert!(missing_session_message(
+        "warning: deprecated flag\nERROR: thread/delete failed: Session Not Found: Abc",
+        "Abc"
+    ));
+    assert!(missing_session_message(
+        "Error: no rollout found for thread id Abc",
+        "Abc"
+    ));
+    assert!(!missing_session_message(
+        "Error: no rollout found for thread id abc",
+        "Abc"
+    ));
+    assert!(!missing_session_message(
+        "thread not found\nError: database is locked",
+        "Abc"
+    ));
+    assert!(!missing_session_message(
+        "warning: background lookup: session not found",
+        "Abc"
+    ));
 }
 
 struct PendingAgentMessage {

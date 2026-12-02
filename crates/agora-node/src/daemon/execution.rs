@@ -204,17 +204,26 @@ impl ExecutionScheduler {
             .expect("one execution should be admitted")
     }
 
-    pub(super) fn barrier(
+    pub(super) fn reset_barriers<'a>(
         &self,
-        key: &SessionKey,
-    ) -> std::result::Result<ExecutionBarrier, SchedulerAdmissionError> {
+        keys: impl IntoIterator<Item = &'a SessionKey>,
+    ) -> std::result::Result<Vec<ExecutionBarrier>, SchedulerAdmissionError> {
         let mut state = self.state();
         if !state.accepting {
             return Err(SchedulerAdmissionError::Closed);
         }
-        Ok(ExecutionBarrier {
-            queue: self.insert_locked(&mut state, key.clone(), ScheduledWork::Barrier),
-        })
+        let mut barriers = Vec::new();
+        for key in keys {
+            if let Some(queue) = state.queues.get(key) {
+                for execution in queue.iter().filter_map(|entry| entry.work.execution()) {
+                    execution.control.stop();
+                }
+            }
+            barriers.push(ExecutionBarrier {
+                queue: self.insert_locked(&mut state, key.clone(), ScheduledWork::Barrier),
+            });
+        }
+        Ok(barriers)
     }
 
     pub(super) fn stop(
@@ -237,21 +246,6 @@ impl ExecutionScheduler {
                     execution.control.stop();
                     stopped.insert(key.agent_name().to_string());
                 }
-            }
-        }
-        stopped.into_iter().collect()
-    }
-
-    pub(super) fn stop_session_keys(&self, session_keys: &[SessionKey]) -> Vec<String> {
-        let state = self.state();
-        let mut stopped = BTreeSet::new();
-        for key in session_keys {
-            let Some(queue) = state.queues.get(key) else {
-                continue;
-            };
-            for execution in queue.iter().filter_map(|entry| entry.work.execution()) {
-                execution.control.stop();
-                stopped.insert(key.agent_name().to_string());
             }
         }
         stopped.into_iter().collect()

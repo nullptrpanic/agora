@@ -121,7 +121,7 @@ async fn scheduler_close_interrupts_runs_rejects_admission_and_waits_for_complet
     );
     let barrier_key = SessionKey::new("codex", IsolationScope::session("lark", "chat-1"));
     assert!(matches!(
-        scheduler.barrier(&barrier_key),
+        scheduler.reset_barriers([&barrier_key]),
         Err(SchedulerAdmissionError::Closed)
     ));
 

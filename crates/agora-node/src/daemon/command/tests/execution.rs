@@ -172,7 +172,7 @@ async fn scheduler_barrier_serializes_reset_without_becoming_an_agent_run() {
         key.clone(),
         std::path::PathBuf::from("/tmp/agora-command-test"),
     ));
-    let mut barrier = scheduler.barrier(&key).unwrap();
+    let mut barrier = scheduler.reset_barriers([&key]).unwrap().pop().unwrap();
 
     assert_eq!(barrier.ahead(), 1);
     assert_eq!(scheduler.interrupt_all(), 1);
@@ -407,9 +407,20 @@ async fn execution_stops_every_run_using_a_reset_session_key() {
         ),
     );
 
-    assert_eq!(
-        scheduler.stop_session_keys(std::slice::from_ref(&shared)),
-        vec!["codex".to_string()]
+    let _barriers = scheduler.reset_barriers([&shared]).unwrap();
+    let (_later_ticket, later) = scheduled_run(
+        &scheduler,
+        ExecutionScope::new(
+            "telegram",
+            "chat-3",
+            shared,
+            "/tmp/agora-command-test".into(),
+        ),
+    );
+    assert!(
+        timeout(Duration::from_millis(20), later.cancelled())
+            .await
+            .is_err()
     );
     assert_eq!(lark.cancelled().await, AgentRunCancellation::Stopped);
     assert_eq!(telegram.cancelled().await, AgentRunCancellation::Stopped);

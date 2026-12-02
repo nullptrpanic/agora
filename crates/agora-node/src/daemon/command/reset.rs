@@ -6,7 +6,6 @@ use crate::i18n;
 use crate::store::{SessionKey, SessionStore, StoreSessionKey};
 use agora_core::logger;
 use anyhow::Result;
-use std::collections::VecDeque;
 
 #[derive(Clone)]
 pub(super) struct ResetCommand {
@@ -57,7 +56,7 @@ impl ResetCommand {
         agents: &[ConfiguredAgent],
         admission: &crate::daemon::RouteAdmission,
     ) -> Vec<String> {
-        let mut resets = agents
+        let resets = agents
             .iter()
             .map(|agent| {
                 let key = SessionKey::new(
@@ -65,23 +64,26 @@ impl ResetCommand {
                     agent.isolation_scope(channel.configured_name(), session_id),
                 );
                 let store_key = agent.store_session_key(channel, session_id);
-                let barrier = self.scheduler.barrier(&key);
-                (agent.clone(), key, store_key, barrier)
+                (agent, key, store_key)
             })
-            .collect::<VecDeque<_>>();
-        let keys = resets
-            .iter()
-            .map(|(_, key, _, _)| key.clone())
             .collect::<Vec<_>>();
-        self.scheduler.stop_session_keys(&keys);
+        let barriers = self
+            .scheduler
+            .reset_barriers(resets.iter().map(|(_, key, _)| key));
         admission.complete();
+        let barriers = match barriers {
+            Ok(barriers) => barriers,
+            Err(error) => {
+                logger::error!("agent session reset admission failed: {}", error);
+                return agents.iter().map(|agent| agent.name().to_owned()).collect();
+            }
+        };
 
         let mut failed = Vec::new();
-        while let Some((agent, key, store_key, barrier)) = resets.pop_front() {
+        for ((agent, key, store_key), mut barrier) in resets.into_iter().zip(barriers) {
             let result = async {
-                let mut barrier = barrier?;
                 barrier.wait_until_front().await?;
-                self.reset_agent_session(&store_key, &agent).await
+                self.reset_agent_session(&store_key, agent).await
             }
             .await;
             if let Err(err) = result {

@@ -122,7 +122,7 @@ async fn reset_preserves_the_mapping_when_backend_deletion_fails() {
     let script = temp.path().join("codex");
     std::fs::write(
         &script,
-        "#!/bin/sh\nprintf 'backend refused deletion' >&2\nexit 7\n",
+        "#!/bin/sh\nprintf 'warning: session not found\\nError: backend refused deletion' >&2\nexit 7\n",
     )
     .unwrap();
     let mut permissions = std::fs::metadata(&script).unwrap().permissions();
