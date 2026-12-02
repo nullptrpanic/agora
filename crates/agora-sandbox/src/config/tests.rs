@@ -369,3 +369,39 @@ fn semantic_session_identity_normalizes_missing_path_aliases() {
         second.session_identity(&hook).unwrap()
     );
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn retargeted_execution_alias_invalidates_the_session_and_its_pending_start() {
+    let root = tempfile::tempdir().unwrap();
+    let hook = root.path().join("hook");
+    let alias = root.path().join("alias");
+    for name in ["hook", "first", "second"] {
+        std::fs::write(root.path().join(name), name).unwrap();
+    }
+    symlink("first", &alias).unwrap();
+    let path = write_config(
+        root.path(),
+        &serde_json::json!({
+            "workdir": "state", "execution": {"bypass": [alias]}
+        })
+        .to_string(),
+    );
+    let first = RunConfig::load(&path).unwrap();
+    let id = first.session_identity(&hook).unwrap();
+    let pending = first.into_runtime(hook.clone());
+    pending.validate().unwrap();
+
+    std::fs::remove_file(&alias).unwrap();
+    symlink("second", &alias).unwrap();
+    let next = RunConfig::load(&path).unwrap();
+    assert_ne!(id, next.session_identity(&hook).unwrap());
+    assert!(
+        pending
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .contains("targets changed")
+    );
+    next.into_runtime(hook).validate().unwrap();
+}

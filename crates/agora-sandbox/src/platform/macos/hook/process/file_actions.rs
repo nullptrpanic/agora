@@ -3,7 +3,7 @@
 
 use super::super::filesystem::{self, FilesystemHookGuard};
 use super::*;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 
 #[derive(Clone)]
@@ -24,6 +24,22 @@ impl Action {
             }
             Self::Dup2(source, destination) => [*source, *destination],
             Self::Chdir(_) => [-1, -1],
+        }
+    }
+
+    pub(in crate::platform::hook) fn update_private_descriptors(&self, private: &mut HashSet<i32>) {
+        match self {
+            Self::Close(fd) | Self::Open(fd, ..) => {
+                private.remove(fd);
+            }
+            Self::Dup2(source, destination) => {
+                if private.contains(source) {
+                    private.insert(*destination);
+                } else {
+                    private.remove(destination);
+                }
+            }
+            Self::Inherit(_) | Self::Chdir(_) | Self::Fchdir(_) => {}
         }
     }
 
@@ -211,21 +227,11 @@ impl SpawnFileActions {
             }
             return Ok(prepared);
         };
-        let mut close_fds = control_fds
-            .into_iter()
-            .chain(prepared.local.close.iter().copied())
-            .collect::<std::collections::BTreeSet<_>>();
+        let mut close_fds = control_fds.into_iter().collect::<HashSet<_>>();
         for action in &recorded {
-            match action {
-                Action::Close(fd) | Action::Open(fd, ..) => {
-                    close_fds.remove(fd);
-                }
-                Action::Dup2(_, destination) => {
-                    close_fds.remove(destination);
-                }
-                Action::Inherit(_) | Action::Chdir(_) | Action::Fchdir(_) => {}
-            }
+            action.update_private_descriptors(&mut close_fds);
         }
+        close_fds.extend(&prepared.local.close);
         if close_fds.is_empty() {
             return Ok(prepared);
         }
@@ -449,3 +455,24 @@ dyld_interpose!(
     agora_sandbox_posix_spawn_file_actions_addfchdir_np,
     posix_spawn_file_actions_addfchdir_np
 );
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn private_descriptor_tracking_preserves_aliases_until_replaced() {
+        let mut private = HashSet::from([4, 5]);
+        for action in [
+            Action::Dup2(4, 7),
+            Action::Dup2(7, 8),
+            Action::Close(4),
+            Action::Dup2(3, 7),
+            Action::Inherit(5),
+            Action::Dup2(8, 8),
+        ] {
+            action.update_private_descriptors(&mut private);
+        }
+        assert_eq!(private, HashSet::from([5, 8]));
+    }
+}

@@ -31,33 +31,12 @@ impl ProtectedEnvironment {
     fn passthrough() -> Self {
         Self {
             additions: BTreeMap::new(),
-            removals: vec![
-                TOKEN.into(),
-                PROXY_IPV4.into(),
-                PROXY_IPV6.into(),
-                EXECUTION_CONTROL.into(),
-                EXECUTION_TOKEN.into(),
-                AUDIT_CONTROL.into(),
-                AUDIT_TOKEN.into(),
-                HOOK_LIBRARIES.into(),
-                FILESYSTEM_ROOT.into(),
-                FILESYSTEM_MODE.into(),
-                FILESYSTEM_CIPHER_KEY.into(),
-                LOCAL_FILESYSTEM_CONTROL.into(),
-                LOCAL_FILESYSTEM_TOKEN.into(),
-                INHERITED_LOCAL_DESCRIPTORS.into(),
-                REMOTE_CONTROL.into(),
-                REMOTE_TOKEN.into(),
-                REMOTE_ROOTS.into(),
-                REMOTE_CURRENT_DIRECTORY.into(),
-                NATIVE_PASSTHROUGH_ROOTS.into(),
-                TLS_TRUST_ANCHOR_DER.into(),
-                TLS_TRUST_BUNDLE.into(),
-                JAVA_TRUST_STORE_ENVIRONMENT.into(),
-                PENDING_PROCESS_EVENT_ENVIRONMENT.into(),
-                TRACE_ID_ENVIRONMENT.into(),
-                "DYLD_INSERT_LIBRARIES".into(),
-            ],
+            removals: CHILD_RUNTIME_ENVIRONMENT
+                .into_iter()
+                .filter(|key| !TLS_CLIENT_TRUST_ENVIRONMENT.contains(key))
+                .chain(["DYLD_INSERT_LIBRARIES"])
+                .map(OsString::from)
+                .collect(),
         }
     }
 
@@ -161,11 +140,10 @@ impl SandboxRuntime {
     where
         C: Callback,
     {
-        config.validate()?;
+        let native_executable_passthroughs = config.validated_executable_targets()?;
         let native_passthrough_roots =
             serde_json::to_string(&config.effective_native_passthrough_roots()?)
                 .context("failed to encode native passthrough roots")?;
-        let native_executable_passthroughs = config.effective_native_executable_passthroughs()?;
         let callback = std::sync::Arc::new(callback);
         let filesystem_workdir = config.workdir.clone();
         let filesystem_mode = config.filesystem_mode;
@@ -618,11 +596,30 @@ impl RunningSandboxCommand {
         let inherited_libraries = command.effective_environment("DYLD_INSERT_LIBRARIES");
         let inherited_java_options = command.effective_environment(JAVA_TOOL_OPTIONS_ENVIRONMENT);
         let inherited_java_store = command.effective_environment(JAVA_TRUST_STORE_ENVIRONMENT);
+        let managed_trust_bundle = command.effective_environment(TLS_TRUST_BUNDLE);
+        let managed_trust_keys = TLS_CLIENT_TRUST_ENVIRONMENT.map(|key| {
+            managed_trust_bundle
+                .as_ref()
+                .filter(|bundle| command.effective_environment(key).as_ref() == Some(*bundle))
+                .map(|_| key)
+        });
         command.apply_prepared(launch);
         let mut child = command.into_command();
         child.kill_on_drop(true);
         launch.environment.apply(&mut child);
-        if !launch.is_passthrough() {
+        if launch.is_passthrough() {
+            for key in managed_trust_keys.into_iter().flatten() {
+                child.env_remove(key);
+            }
+            if let (Some(options), Some(store)) = (&inherited_java_options, &inherited_java_store) {
+                match strip_managed_java_tool_options(options.as_bytes(), store.as_bytes()) {
+                    Some(options) => {
+                        child.env(JAVA_TOOL_OPTIONS_ENVIRONMENT, OsString::from_vec(options))
+                    }
+                    None => child.env_remove(JAVA_TOOL_OPTIONS_ENVIRONMENT),
+                };
+            }
+        } else {
             if let Some(java_store) = launch
                 .environment
                 .additions()

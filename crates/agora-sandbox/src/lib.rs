@@ -2,6 +2,8 @@
 mod audit;
 pub mod callback;
 #[cfg(target_os = "macos")]
+mod environment;
+#[cfg(target_os = "macos")]
 mod execution;
 mod filesystem;
 #[cfg(not(agora_sandbox_hook_build))]

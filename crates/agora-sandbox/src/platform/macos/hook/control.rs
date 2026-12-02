@@ -1,11 +1,11 @@
-use super::config::{
-    AUDIT_CONTROL_DESCRIPTOR, CONTROL_LOCK_DESCRIPTOR, EXECUTION_CONTROL_DESCRIPTOR,
-    LOCAL_CONTROL_DESCRIPTOR, REMOTE_CONTROL_DESCRIPTOR,
-};
 #[cfg(any(agora_sandbox_hook_build, test, coverage))]
 use super::config::{HookConfig, InheritedControlDescriptors};
 #[cfg(any(agora_sandbox_hook_build, test, coverage))]
 use crate::audit::AuditClient;
+use crate::environment::{
+    AUDIT_CONTROL_DESCRIPTOR, CONTROL_LOCK_DESCRIPTOR, EXECUTION_CONTROL_DESCRIPTOR,
+    LOCAL_CONTROL_DESCRIPTOR, REMOTE_CONTROL_DESCRIPTOR,
+};
 #[cfg(any(agora_sandbox_hook_build, test, coverage))]
 use crate::execution::encode_ping_request;
 use crate::execution::{PrepareResponse, decode_prepare_response, frame_length};

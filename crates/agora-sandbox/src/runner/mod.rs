@@ -12,6 +12,8 @@ use crate::audit::AuditController;
 use crate::audit::PENDING_PROCESS_EVENT_ENVIRONMENT;
 use crate::callback::Callback;
 #[cfg(target_os = "macos")]
+use crate::environment::*;
+#[cfg(target_os = "macos")]
 use crate::execution::{
     ExecutionController, PreparedExecutableTarget, resolve_executable, resolve_shebang,
 };
@@ -23,7 +25,7 @@ use crate::filesystem::{
 #[cfg(target_os = "macos")]
 use crate::network::client_trust::{
     JAVA_TOOL_OPTIONS_ENVIRONMENT, JAVA_TRUST_STORE_ENVIRONMENT, encode_java_trust_store,
-    merged_java_tool_options,
+    merged_java_tool_options, strip_managed_java_tool_options,
 };
 use crate::network::{NetworkConfig, NetworkController, NetworkRunContext, TlsMode};
 pub use crate::nfs::SmbRemoteConfig;
@@ -57,60 +59,11 @@ use std::time::Duration;
 use tokio::process::Command;
 use uuid::Uuid;
 
-const TOKEN: &str = "AGORA_SANDBOX_TOKEN";
-const PROXY_IPV4: &str = "AGORA_SANDBOX_PROXY_IPV4";
-const PROXY_IPV6: &str = "AGORA_SANDBOX_PROXY_IPV6";
-#[cfg(target_os = "macos")]
-const EXECUTION_CONTROL: &str = "AGORA_SANDBOX_EXECUTION_CONTROL";
-#[cfg(target_os = "macos")]
-const EXECUTION_TOKEN: &str = "AGORA_SANDBOX_EXECUTION_TOKEN";
-#[cfg(target_os = "macos")]
-const AUDIT_CONTROL: &str = "AGORA_SANDBOX_AUDIT_CONTROL";
-#[cfg(target_os = "macos")]
-const AUDIT_TOKEN: &str = "AGORA_SANDBOX_AUDIT_TOKEN";
-#[cfg(target_os = "macos")]
-const HOOK_LIBRARIES: &str = "AGORA_SANDBOX_HOOK_LIBRARIES";
-#[cfg(target_os = "macos")]
-const FILESYSTEM_ROOT: &str = "AGORA_SANDBOX_FILESYSTEM_ROOT";
-#[cfg(target_os = "macos")]
-const FILESYSTEM_MODE: &str = "AGORA_SANDBOX_FILESYSTEM_MODE";
-#[cfg(target_os = "macos")]
-const FILESYSTEM_CIPHER_KEY: &str = "AGORA_SANDBOX_FILESYSTEM_CIPHER_KEY";
-#[cfg(target_os = "macos")]
-const LOCAL_FILESYSTEM_CONTROL: &str = "AGORA_SANDBOX_LOCAL_FILESYSTEM_CONTROL";
-#[cfg(target_os = "macos")]
-const LOCAL_FILESYSTEM_TOKEN: &str = "AGORA_SANDBOX_LOCAL_FILESYSTEM_TOKEN";
-#[cfg(target_os = "macos")]
-const INHERITED_LOCAL_DESCRIPTORS: &str = "AGORA_SANDBOX_INHERITED_LOCAL_DESCRIPTORS";
-#[cfg(target_os = "macos")]
-const REMOTE_CONTROL: &str = "AGORA_SANDBOX_REMOTE_CONTROL";
-#[cfg(target_os = "macos")]
-const REMOTE_TOKEN: &str = "AGORA_SANDBOX_REMOTE_TOKEN";
-#[cfg(target_os = "macos")]
-const REMOTE_ROOTS: &str = "AGORA_SANDBOX_REMOTE_ROOTS";
-#[cfg(target_os = "macos")]
-const REMOTE_CURRENT_DIRECTORY: &str = "AGORA_SANDBOX_REMOTE_CURRENT_DIRECTORY";
-#[cfg(target_os = "macos")]
-const NATIVE_PASSTHROUGH_ROOTS: &str = "AGORA_SANDBOX_NATIVE_PASSTHROUGH_ROOTS";
-#[cfg(target_os = "macos")]
-const TLS_TRUST_ANCHOR_DER: &str = "AGORA_SANDBOX_TLS_TRUST_ANCHOR_DER";
-#[cfg(target_os = "macos")]
-const TLS_TRUST_BUNDLE: &str = "AGORA_SANDBOX_TLS_TRUST_BUNDLE";
 const DEFAULT_TLS_CA_CERTIFICATE: &str = "ca/ca.crt";
 const DEFAULT_TLS_CA_PRIVATE_KEY: &str = "ca/ca.key";
 const DEFAULT_NATIVE_PASSTHROUGH_ROOT: &str = "/dev";
 #[cfg(target_os = "macos")]
 const TLS_TRUST_BUNDLE_DIRECTORY: &str = "ca";
-#[cfg(target_os = "macos")]
-const TLS_CLIENT_TRUST_ENVIRONMENT: [&str; 6] = [
-    "SSL_CERT_FILE",
-    "CURL_CA_BUNDLE",
-    "REQUESTS_CA_BUNDLE",
-    "PIP_CERT",
-    "NODE_EXTRA_CA_CERTS",
-    "GIT_SSL_CAINFO",
-];
-
 #[cfg(target_os = "macos")]
 async fn filesystem_blocking<T>(operation: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T>
 where
@@ -139,6 +92,7 @@ pub struct SandboxConfig {
     native_passthrough_roots: Vec<PathBuf>,
     execution_mode: ExecutionMode,
     native_executable_passthroughs: Vec<PathBuf>,
+    expected_executable_targets: Option<Vec<PathBuf>>,
     tls_ca: Option<TlsCaFiles>,
     smb_remotes: Vec<SmbRemoteConfig>,
     #[cfg(test)]
@@ -181,6 +135,7 @@ impl SandboxConfig {
             native_passthrough_roots: vec![PathBuf::from(DEFAULT_NATIVE_PASSTHROUGH_ROOT)],
             execution_mode: ExecutionMode::default(),
             native_executable_passthroughs: Vec::new(),
+            expected_executable_targets: None,
             tls_ca: None,
             smb_remotes: Vec::new(),
             #[cfg(test)]
@@ -249,7 +204,18 @@ impl SandboxConfig {
     }
 
     pub fn with_native_executable_passthrough(mut self, executable: impl Into<PathBuf>) -> Self {
+        self.expected_executable_targets = None;
         self.native_executable_passthroughs.push(executable.into());
+        self
+    }
+
+    // The CLI hashes these targets at config load. Verify the same snapshot
+    // before installing the controller's policy, including after symlink changes.
+    #[doc(hidden)]
+    pub fn with_expected_executable_targets(mut self, mut paths: Vec<PathBuf>) -> Self {
+        paths.sort();
+        paths.dedup();
+        self.expected_executable_targets = Some(paths);
         self
     }
 
@@ -294,6 +260,10 @@ impl SandboxConfig {
     }
 
     pub fn validate(&self) -> Result<()> {
+        self.validated_executable_targets().map(drop)
+    }
+
+    fn validated_executable_targets(&self) -> Result<Vec<PathBuf>> {
         self.network.validate()?;
         let native_passthrough_roots = self.native_passthrough_root_aliases()?;
         let native_executable_passthroughs = self.native_executable_passthrough_aliases()?;
@@ -321,7 +291,20 @@ impl SandboxConfig {
                 bail!("encrypted filesystem key cannot be used with plain filesystem mode")
             }
         }
-        Ok(())
+        let mut targets = native_executable_passthroughs
+            .into_iter()
+            .map(|(_, target)| target)
+            .collect::<Vec<_>>();
+        targets.sort();
+        targets.dedup();
+        if self
+            .expected_executable_targets
+            .as_ref()
+            .is_some_and(|expected| *expected != targets)
+        {
+            bail!("execution bypass targets changed since sandbox configuration was loaded");
+        }
+        Ok(targets)
     }
 
     fn resolved_workdir(&self) -> Result<(PathBuf, PathBuf)> {
@@ -437,18 +420,6 @@ impl SandboxConfig {
                 Ok((executable, resolved))
             })
             .collect()
-    }
-
-    #[cfg(target_os = "macos")]
-    fn effective_native_executable_passthroughs(&self) -> Result<Vec<PathBuf>> {
-        let mut effective = self
-            .normalized_native_executable_passthroughs()?
-            .into_iter()
-            .map(|executable| crate::filesystem::resolve_existing_ancestor(&executable))
-            .collect::<Result<Vec<_>>>()?;
-        effective.sort();
-        effective.dedup();
-        Ok(effective)
     }
 
     fn validate_smb_remotes(

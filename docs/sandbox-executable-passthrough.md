@@ -70,12 +70,12 @@ SDK equivalents on `SandboxConfig`:
 | --- | --- | --- |
 | `ExecutionMode::Strict` (default) | `"strict"` | Prepares and ad-hoc re-signs all SIP / dyld-restricted executables so they remain inside the hook boundary. Only host lower executables matching `execution.bypass` run natively without re-signing or injection. |
 | `ExecutionMode::Restricted` | `"restricted"` | Automatically passes through host lower executables that would require copying/re-signing **and** carry restricted (non-allowlisted) entitlements—such as `/usr/bin/security`, `defaults`, `codesign`, `osascript`—plus any explicit `execution.bypass` entries. SIP/Hardened binaries without restricted entitlements (`/bin/sh`, `/bin/bash`, `/usr/bin/curl`, `/usr/bin/git`, `/usr/bin/python3`, etc.) remain copied, re-signed, and hooked inside the sandbox. |
-| `ExecutionMode::Bypass` | `"bypass"` | Passes through all host lower executables that would otherwise require copying and ad-hoc re-signing (SIP-protected or `CS_DYLD_RESTRICTED`), plus any `execution.bypass` entries. Directly injectable binaries (unrestricted CLIs, shebang scripts, and sandbox COW binaries) remain hooked. |
+| `ExecutionMode::Bypass` | `"bypass"` | Passes through all host lower executables that would otherwise require copying and ad-hoc re-signing (SIP-protected or `CS_DYLD_RESTRICTED`), plus any `execution.bypass` entries. Directly injectable Mach-O binaries and sandbox COW Mach-O binaries remain hooked. A shebang script follows the decision for its declared interpreter. |
 
 #### Validation Rules
 
 - `execution.bypass` entries must be normalized absolute file paths (not `/`), must not point to an existing directory, must not be `/usr/bin/open`, and must not overlap `<workdir>` or any configured `filesystem.nfs` logical root (comparing both normalized paths and canonical existing-ancestor aliases).
-- Both `execution.mode` and the sorted, deduplicated `execution.bypass` list participate in the CLI `session_identity` SHA-256 digest so sessions with different execution policies cannot be shared.
+- Both `execution.mode` and the sorted, deduplicated `execution.bypass` list with its resolved targets participate in the CLI `session_identity` SHA-256 digest so sessions with different execution policies cannot be shared.
 
 ### 3. ExecutionController-Authoritative Adjudication
 
@@ -85,7 +85,7 @@ Instead of propagating the bypass list through child environment variables and m
    - Overlay `whiteout` entries still fail with `ENOENT` and never fall through to the host binary.
    - Overlay `cow` entries (`is_internal(&source) == true`) **never** qualify for passthrough, preventing sandbox-written code from escaping the hook by overwriting a bypassed path.
    - `/usr/bin/open` continues to fail with `ENOTSUP`.
-   - Shebang scripts continue through normal script/interpreter preparation.
+   - Shebang scripts continue through normal script/interpreter preparation. Both launch paths run the script without the hook when its interpreter qualifies for passthrough.
    - Host lower executables matching `execution.bypass` (by canonical resolved path) or the active `ExecutionMode` return `PreparedExecutableTarget::Passthrough(source)` without copying into `<workdir>/fs` or running `lipo`/`codesign`.
 2. `execution/protocol.rs` bumps `EXECUTION_PROTOCOL_VERSION` from `6` to `7` and adds `PrepareResponse::Passthrough(PathBuf)` (status `3`).
 3. `session/protocol.rs` bumps `PROTOCOL_VERSION` from `1` to `2` and adds `passthrough: bool` to `WirePreparedLaunch`.
@@ -96,7 +96,7 @@ When a launch target is `Passthrough`:
 
 - **Environment scrubbing**
   - Descendant hook launches (`ChildEnvironment::passthrough`) remove `DYLD_INSERT_LIBRARIES`, all `CHILD_RUNTIME_ENVIRONMENT` keys (`AGORA_SANDBOX_*`, `AGORA_SANDBOX_PENDING_PROCESS_EVENT`, `AGORA_SANDBOX_TRACE_ID`, and the 6 `TLS_CLIENT_TRUST_ENVIRONMENT` keys), and strip Agora-injected trust-store options from `JAVA_TOOL_OPTIONS` while preserving user-supplied JVM options.
-  - Top-level passthrough launches (`ProtectedEnvironment::passthrough`) remove `DYLD_INSERT_LIBRARIES` and all `AGORA_SANDBOX_*` keys and skip `DYLD_INSERT_LIBRARIES` / `JAVA_TOOL_OPTIONS` injection.
+  - Top-level passthrough launches (`ProtectedEnvironment::passthrough`) remove `DYLD_INSERT_LIBRARIES`, Agora runtime keys, trust variables pointing to the inherited Agora CA bundle, and Agora-managed Java trust-store options. Other JVM options and user-configured CA bundle paths survive.
 - **File descriptor isolation**
   - Authenticated inherited control stream descriptors (`lock`, execution, audit, local Broker, remote Broker) and local encrypted auxiliary (`state`/`lock`) descriptors are **never** inherited by unhooked passthrough children:
     - `posix_spawn` / `posix_spawnp` (`SpawnFileActions::prepare_passthrough`) omits `addinherit_np` and appends `posix_spawn_file_actions_addclose` for every control/auxiliary descriptor not already closed or replaced by caller file actions (failing closed with `ENOTSUP` if caller file actions predate hook initialization and cannot be inspected).

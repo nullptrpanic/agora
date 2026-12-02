@@ -1,13 +1,13 @@
 #![cfg(target_os = "macos")]
 
-use super::config::{
-    self, CHILD_RUNTIME_ENVIRONMENT, HookConfig, INHERITED_LOCAL_DESCRIPTORS,
-    REMOTE_CURRENT_DIRECTORY,
-};
+use super::config::{self, HookConfig};
 use super::dyld::{dyld_interpose, function_from_interpose};
 use super::set_errno;
 use crate::audit::{AuditClient, AuditEventRequest, PENDING_PROCESS_EVENT_ENVIRONMENT};
 use crate::callback::{CommandContext, ProcessContext, ProcessOperation};
+use crate::environment::{
+    CHILD_RUNTIME_ENVIRONMENT, INHERITED_LOCAL_DESCRIPTORS, REMOTE_CURRENT_DIRECTORY,
+};
 use crate::execution::{
     DEFAULT_EXECUTABLE_PATH, PrepareResponse, encode_prepare_request, resolve_shebang,
 };

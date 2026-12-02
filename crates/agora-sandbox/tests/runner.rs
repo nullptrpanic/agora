@@ -5176,10 +5176,16 @@ assert not leaked_sockets, f"leaked sockets: {leaked_sockets}"
             SandboxCommand::new(&canonical_python)
                 .args([
                     "-c",
-                    "import os; build = {'AGORA_SANDBOX_EMBEDDED_HOOK_MD5', 'AGORA_SANDBOX_EMBEDDED_HOOK_PATH'}; assert 'DYLD_INSERT_LIBRARIES' not in os.environ; assert not any(k.startswith('AGORA_SANDBOX_') and k not in build for k in os.environ)",
+                    "import os; build = {'AGORA_SANDBOX_EMBEDDED_HOOK_MD5', 'AGORA_SANDBOX_EMBEDDED_HOOK_PATH'}; assert 'DYLD_INSERT_LIBRARIES' not in os.environ; assert not any(k.startswith('AGORA_SANDBOX_') and k not in build for k in os.environ); assert 'SSL_CERT_FILE' not in os.environ; assert os.environ['CURL_CA_BUNDLE'] == '/user-ca.pem'; assert os.environ['JAVA_TOOL_OPTIONS'] == '-Xmx256m'",
                 ])
                 .env("DYLD_INSERT_LIBRARIES", hook_library())
-                .env("AGORA_SANDBOX_TOKEN", "stale"),
+                .env("AGORA_SANDBOX_TOKEN", "stale")
+                .env("AGORA_SANDBOX_AUDIT_FD", "unused")
+                .env("SSL_CERT_FILE", "unused")
+                .env("AGORA_SANDBOX_TLS_TRUST_BUNDLE", "unused")
+                .env("CURL_CA_BUNDLE", "/user-ca.pem")
+                .env("AGORA_SANDBOX_JAVA_TRUST_STORE", "/sample.jks")
+                .env("JAVA_TOOL_OPTIONS", "-Xmx256m -Djavax.net.ssl.trustStore=/sample.jks -Djavax.net.ssl.trustStoreType=JKS -Djavax.net.ssl.trustStorePassword=changeit"),
         )
         .await
         .unwrap();

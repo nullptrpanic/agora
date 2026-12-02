@@ -58,27 +58,23 @@ fn collect_local_spawn_aliases(
         opens.push(Arc::clone(open));
     }
     for action in actions {
+        action.update_private_descriptors(&mut originals);
         match action {
             Action::Close(fd) | Action::Open(fd, ..) => {
                 aliases.remove(fd);
-                originals.remove(fd);
             }
-            Action::Dup2(source, destination) => {
-                match aliases.get(source).cloned() {
-                    Some((source, open, _)) => {
-                        aliases.insert(*destination, (source, open, true));
-                    }
-                    None => {
-                        aliases.remove(destination);
-                    }
+            Action::Dup2(source, destination) => match aliases.get(source).cloned() {
+                Some((source, open, _)) => {
+                    aliases.insert(*destination, (source, open, true));
                 }
-                originals.remove(destination);
-            }
+                None => {
+                    aliases.remove(destination);
+                }
+            },
             Action::Inherit(fd) => {
                 if let Some((_, _, inherits)) = aliases.get_mut(fd) {
                     *inherits = true;
                 }
-                originals.remove(fd);
             }
             Action::Chdir(_) | Action::Fchdir(_) => {}
         }

@@ -18,6 +18,7 @@ pub(super) struct RunConfig {
     native_passthrough_roots: Vec<PathBuf>,
     execution_mode: ExecutionMode,
     native_executable_passthroughs: Vec<PathBuf>,
+    resolved_executable_targets: Vec<PathBuf>,
     remotes: Vec<SmbRemoteConfig>,
     log_file: PathBuf,
     identity_seed: [u8; 32],
@@ -78,6 +79,7 @@ impl RunConfig {
         for executable in self.native_executable_passthroughs {
             config = config.with_native_executable_passthrough(executable);
         }
+        config = config.with_expected_executable_targets(self.resolved_executable_targets);
         for remote in self.remotes {
             config = config.with_smb_remote(remote);
         }
@@ -196,8 +198,13 @@ impl StoredConfig {
         native_executable_passthroughs.sort();
         native_executable_passthroughs.dedup();
         identity.usize(native_executable_passthroughs.len());
+        let mut resolved_executable_targets =
+            Vec::with_capacity(native_executable_passthroughs.len());
         for executable in &native_executable_passthroughs {
+            let resolved = canonicalize_with_missing(executable)?;
             identity.path(executable);
+            identity.path(&resolved);
+            resolved_executable_targets.push(resolved);
         }
         let remotes = self.filesystem.nfs;
         identity.usize(remotes.len());
@@ -212,6 +219,7 @@ impl StoredConfig {
             native_passthrough_roots,
             execution_mode,
             native_executable_passthroughs,
+            resolved_executable_targets,
             remotes,
             log_file,
             identity_seed: identity.finish(),
@@ -397,7 +405,12 @@ fn canonicalize_with_missing(path: &Path) -> Result<PathBuf> {
                 }
                 return Ok(resolved);
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
                 let name = ancestor.file_name().with_context(|| {
                     format!("failed to resolve sandbox path {}", path.display())
                 })?;
