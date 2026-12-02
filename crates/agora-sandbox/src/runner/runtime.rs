@@ -139,9 +139,11 @@ impl PreparedLaunch {
 }
 
 pub(crate) struct SandboxRuntime {
-    filesystem: FilesystemWorkspace,
-    _runtime_directory: tempfile::TempDir,
+    // Fields drop in declaration order. Final writeback needs both the
+    // broker's private directory and exclusive ownership of the workspace.
     local_filesystem: Option<LocalController>,
+    _runtime_directory: tempfile::TempDir,
+    filesystem: FilesystemWorkspace,
     execution: ExecutionController,
     network: NetworkController,
     audit: AuditController,
@@ -542,6 +544,10 @@ impl SandboxRuntime {
         }
     }
 
+    pub(super) fn has_local_broker(&self) -> bool {
+        self.local_filesystem.is_some()
+    }
+
     pub(crate) async fn wait_failure(&mut self) -> anyhow::Error {
         #[cfg(feature = "remote-smb")]
         loop {
@@ -600,6 +606,7 @@ pub(crate) struct RunningSandboxCommand {
     child: tokio::process::Child,
     process_group: Option<libc::pid_t>,
     terminal: Option<ForegroundTerminal>,
+    pub(super) reap_before_writeback: bool,
 }
 
 impl RunningSandboxCommand {
@@ -671,6 +678,7 @@ impl RunningSandboxCommand {
         Ok(Self {
             child,
             process_group: Some(process_group),
+            reap_before_writeback: false,
             terminal,
         })
     }
@@ -691,6 +699,32 @@ impl RunningSandboxCommand {
 
     pub(crate) fn id(&self) -> Option<u32> {
         self.child.id()
+    }
+
+    fn reap_child(&mut self) {
+        let Some(pid) = self.child.id() else { return };
+        if self.child.start_kill().is_err() {
+            return;
+        }
+        // Darwin can defer mmap metadata updates until exit. WNOWAIT lets
+        // Tokio reap the child and clear its kill-on-drop state afterwards.
+        let mut status = std::mem::MaybeUninit::<libc::siginfo_t>::uninit();
+        loop {
+            let result = unsafe {
+                libc::waitid(
+                    libc::P_PID,
+                    pid,
+                    status.as_mut_ptr(),
+                    libc::WEXITED | libc::WNOWAIT,
+                )
+            };
+            if result == 0
+                || std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted
+            {
+                break;
+            }
+        }
+        let _ = self.child.try_wait();
     }
 
     pub(crate) fn try_wait(&mut self) -> std::io::Result<Option<ExitStatus>> {
@@ -756,6 +790,9 @@ impl Drop for RunningSandboxCommand {
     fn drop(&mut self) {
         if let Some(process_group) = self.process_group.take() {
             let _ = signal_process_group(process_group, libc::SIGKILL);
+            if self.reap_before_writeback {
+                self.reap_child();
+            }
         }
         if let Some(terminal) = self.terminal.as_mut() {
             let _ = terminal.restore();
@@ -793,6 +830,7 @@ mod tests {
         drop(RunningSandboxCommand {
             child,
             process_group: Some(process_group),
+            reap_before_writeback: false,
             terminal: None,
         });
 

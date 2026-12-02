@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 use tokio::net::UnixListener;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 use uuid::Uuid;
 
@@ -43,9 +43,12 @@ impl LocalRuntime {
 
 pub(crate) struct LocalController {
     runtime: LocalRuntime,
+    #[cfg(test)]
     broker: Arc<LocalBroker>,
     shutdown: watch::Sender<bool>,
-    tasks: JoinSet<Result<()>>,
+    service: Option<oneshot::Receiver<Result<()>>>,
+    finished: oneshot::Receiver<()>,
+    worker: Option<std::thread::JoinHandle<Result<()>>>,
 }
 
 impl LocalController {
@@ -56,7 +59,7 @@ impl LocalController {
     ) -> Result<Self> {
         std::fs::create_dir_all(runtime_directory)?;
         let socket = runtime_directory.join("local-filesystem.sock");
-        let listener = UnixListener::bind(&socket).with_context(|| {
+        let listener = std::os::unix::net::UnixListener::bind(&socket).with_context(|| {
             format!(
                 "failed to bind local filesystem broker {}",
                 socket.display()
@@ -72,14 +75,59 @@ impl LocalController {
             token: runtime.token.clone(),
             broker: Arc::clone(&broker),
         });
-        let (shutdown, receiver) = watch::channel(false);
-        let mut tasks = JoinSet::new();
-        tasks.spawn(Server::new(listener, state).run(receiver));
+        listener.set_nonblocking(true)?;
+        Self::start_worker(runtime, broker, move |shutdown| async move {
+            Server::new(UnixListener::from_std(listener)?, state)
+                .run(shutdown)
+                .await
+        })
+    }
+
+    // Drop can run on the caller's only Tokio thread, or after its runtime has
+    // stopped. The encrypted broker must still drain before the workspace unlocks.
+    fn start_worker<F>(
+        runtime: LocalRuntime,
+        broker: Arc<LocalBroker>,
+        serve: impl FnOnce(watch::Receiver<bool>) -> F + Send + 'static,
+    ) -> Result<Self>
+    where
+        F: Future<Output = Result<()>> + Send + 'static,
+    {
+        let (shutdown, mut receiver) = watch::channel(false);
+        let (stopped, service) = oneshot::channel();
+        let (done, finished) = oneshot::channel();
+        let worker_broker = Arc::clone(&broker);
+        let worker = std::thread::Builder::new()
+            .name("agora-local-broker".into())
+            .spawn(move || {
+                let executor = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()?;
+                executor.block_on(async move {
+                    let service_shutdown = receiver.clone();
+                    let result = tokio::spawn(serve(service_shutdown))
+                        .await
+                        .context("local filesystem broker task failed")
+                        .and_then(|result| result);
+                    let _ = stopped.send(result);
+                    // A service failure wakes the supervisor first. Wait for it
+                    // to terminate the workload before inspecting its mapped files.
+                    let _ = receiver.wait_for(|shutdown| *shutdown).await;
+                });
+                let flush = worker_broker
+                    .flush_all()
+                    .context("local filesystem final flush failed");
+                let _ = done.send(());
+                flush
+            })?;
         Ok(Self {
             runtime,
+            #[cfg(test)]
             broker,
             shutdown,
-            tasks,
+            service: Some(service),
+            finished,
+            worker: Some(worker),
         })
     }
 
@@ -87,44 +135,47 @@ impl LocalController {
         &self.runtime
     }
 
+    fn join(&mut self) -> Result<()> {
+        match self.worker.take() {
+            Some(worker) => worker
+                .join()
+                .map_err(|_| anyhow::anyhow!("local filesystem broker task failed"))?,
+            None => Ok(()),
+        }
+    }
+
     pub(crate) async fn wait_failure(&mut self) -> anyhow::Error {
-        match self.tasks.join_next().await {
-            Some(Ok(Ok(()))) => anyhow::anyhow!("local filesystem broker stopped unexpectedly"),
-            Some(Ok(Err(error))) => error.context("local filesystem broker failed"),
-            Some(Err(error)) => {
-                anyhow::Error::from(error).context("local filesystem broker task failed")
-            }
-            None => anyhow::anyhow!("local filesystem broker has no active task"),
+        let Some(service) = self.service.as_mut() else {
+            return anyhow::anyhow!("local filesystem broker has no active task");
+        };
+        let result = service.await;
+        self.service = None;
+        match result {
+            Ok(Ok(())) => anyhow::anyhow!("local filesystem broker stopped unexpectedly"),
+            Ok(Err(error)) => error.context("local filesystem broker failed"),
+            Err(error) => anyhow::Error::from(error).context("local filesystem broker task failed"),
         }
     }
 
     pub(crate) async fn shutdown(mut self) -> Result<()> {
         let _ = self.shutdown.send(true);
-        let mut first = None;
-        while let Some(result) = self.tasks.join_next().await {
-            match result {
-                Ok(Ok(())) => {}
-                Ok(Err(error)) if first.is_none() => first = Some(error),
-                Err(error) if first.is_none() => first = Some(error.into()),
-                _ => {}
-            }
+        let _ = (&mut self.finished).await;
+        self.join()?;
+        if let Some(service) = self.service.take() {
+            service
+                .await
+                .context("local filesystem broker task failed")??;
         }
-        let broker = Arc::clone(&self.broker);
-        tokio::task::spawn_blocking(move || broker.flush_all())
-            .await
-            .context("local filesystem final flush task failed")??;
-        let _ = std::fs::remove_file(&self.runtime.socket);
-        match first {
-            Some(error) => Err(error),
-            None => Ok(()),
-        }
+        Ok(())
     }
 }
 
 impl Drop for LocalController {
     fn drop(&mut self) {
         let _ = self.shutdown.send(true);
-        self.tasks.abort_all();
+        if let Err(error) = self.join() {
+            agora_core::logger::error!("local filesystem shutdown failed: {error:#}");
+        }
         let _ = std::fs::remove_file(&self.runtime.socket);
     }
 }
@@ -223,63 +274,66 @@ impl Server {
             MAPPED_WRITEBACK_INTERVAL,
         );
         mapped_writeback.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        loop {
-            tokio::select! {
-                biased;
-                changed = shutdown.changed() => {
-                    if changed.is_err() || *shutdown.borrow() {
-                        shutdown_requested.store(true, Ordering::Release);
-                        break;
+        let service_result = async {
+            loop {
+                tokio::select! {
+                    biased;
+                    changed = shutdown.changed() => {
+                        if changed.is_err() || *shutdown.borrow() {
+                            break;
+                        }
                     }
-                }
-                Some(_) = tasks.join_next(), if !tasks.is_empty() => {
-                    controls.retain(|control: &Weak<ConnectionControl>| control.strong_count() != 0);
-                }
-                Some(result) = writebacks.join_next(), if !writebacks.is_empty() => {
-                    result
-                        .context("local filesystem writeback task failed")??;
-                }
-                _ = expiry.tick() => {
-                    self.state.broker.expire_requests();
-                },
-                _ = writeback.tick(), if writebacks.is_empty() => {
-                    if self.state.broker.writeback_pending() {
+                    Some(_) = tasks.join_next(), if !tasks.is_empty() => {
+                        controls.retain(|control: &Weak<ConnectionControl>| control.strong_count() != 0);
+                    }
+                    Some(result) = writebacks.join_next(), if !writebacks.is_empty() => {
+                        result
+                            .context("local filesystem writeback task failed")??;
+                    }
+                    _ = expiry.tick() => {
+                        self.state.broker.expire_requests();
+                    },
+                    _ = writeback.tick(), if writebacks.is_empty() => {
+                        if self.state.broker.writeback_pending() {
+                            let broker = Arc::clone(&self.state.broker);
+                            writebacks.spawn_blocking(move || broker.flush_due(Instant::now()));
+                        }
+                    },
+                    _ = mapped_writeback.tick(), if writebacks.is_empty() => {
                         let broker = Arc::clone(&self.state.broker);
-                        writebacks.spawn_blocking(move || broker.flush_due(Instant::now()));
+                        writebacks.spawn_blocking(move || broker.flush_mapped_changed());
+                    },
+                    Some(attached_connection) = self.attached_rx.recv() => {
+                        let AttachedConnection { stream, permit } = attached_connection;
+                        self.spawn_connection(
+                            &mut tasks,
+                            &mut controls,
+                            stream,
+                            permit,
+                            Arc::clone(&shutdown_requested),
+                        )?;
                     }
-                },
-                _ = mapped_writeback.tick(), if writebacks.is_empty() => {
-                    let broker = Arc::clone(&self.state.broker);
-                    writebacks.spawn_blocking(move || broker.flush_mapped_changed());
-                },
-                Some(attached_connection) = self.attached_rx.recv() => {
-                    let AttachedConnection { stream, permit } = attached_connection;
-                    self.spawn_connection(
-                        &mut tasks,
-                        &mut controls,
-                        stream,
-                        permit,
-                        Arc::clone(&shutdown_requested),
-                    )?;
-                }
-                accepted = self.listener.accept() => {
-                    let (stream, _) = accepted?;
-                    let Ok(permit) = Arc::clone(&self.connections).try_acquire_owned() else {
-                        drop(stream);
-                        continue;
-                    };
-                    let stream = stream.into_std()?;
-                    stream.set_nonblocking(false)?;
-                    self.spawn_connection(
-                        &mut tasks,
-                        &mut controls,
-                        stream,
-                        permit,
-                        Arc::clone(&shutdown_requested),
-                    )?;
+                    accepted = self.listener.accept() => {
+                        let (stream, _) = accepted?;
+                        let Ok(permit) = Arc::clone(&self.connections).try_acquire_owned() else {
+                            drop(stream);
+                            continue;
+                        };
+                        let stream = stream.into_std()?;
+                        stream.set_nonblocking(false)?;
+                        self.spawn_connection(
+                            &mut tasks,
+                            &mut controls,
+                            stream,
+                            permit,
+                            Arc::clone(&shutdown_requested),
+                        )?;
+                    }
                 }
             }
-        }
+            Ok::<_, anyhow::Error>(())
+        }.await;
+        shutdown_requested.store(true, Ordering::Release);
         self.attached_rx.close();
         while self.attached_rx.try_recv().is_ok() {}
         controls
@@ -290,7 +344,7 @@ impl Server {
         while let Some(result) = writebacks.join_next().await {
             result.context("local filesystem writeback task failed")??;
         }
-        Ok(())
+        service_result
     }
 
     fn spawn_connection(

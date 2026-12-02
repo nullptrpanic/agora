@@ -944,6 +944,7 @@ where
                 return Err(error);
             }
         };
+        command.reap_before_writeback = runtime.has_local_broker();
         let (stdin, stdout, stderr) = command.take_stdio();
         Ok(SandboxChild {
             stdin,

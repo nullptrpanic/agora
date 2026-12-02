@@ -12,17 +12,23 @@ fn cipher() -> FileCipher {
     FileCipher::derive(b"controller-key", b"0123456789abcdef").unwrap()
 }
 
-fn idle_controller(root: &Path, tasks: JoinSet<Result<()>>) -> LocalController {
-    let (shutdown, _receiver) = watch::channel(false);
-    LocalController {
-        runtime: LocalRuntime {
-            socket: root.join("unused.sock"),
-            token: "token".to_string(),
-        },
-        broker: Arc::new(LocalBroker::new(root, cipher()).unwrap()),
-        shutdown,
-        tasks,
+fn test_runtime(root: &Path) -> LocalRuntime {
+    LocalRuntime {
+        socket: root.join("unused.sock"),
+        token: "token".into(),
     }
+}
+
+fn idle_controller(
+    root: &Path,
+    result: impl FnOnce() -> Result<()> + Send + 'static,
+) -> LocalController {
+    LocalController::start_worker(
+        test_runtime(root),
+        Arc::new(LocalBroker::new(root, cipher()).unwrap()),
+        move |_| async move { result() },
+    )
+    .unwrap()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -467,35 +473,29 @@ async fn shutdown_drains_service_work_before_the_final_flush() {
     };
     let plaintext = response.descriptors.remove(0);
 
-    let (shutdown, mut receiver) = watch::channel(false);
-    let mut tasks = JoinSet::new();
     let task_broker = Arc::clone(&broker);
-    tasks.spawn(async move {
-        receiver.changed().await.unwrap();
-        plaintext.write_all_at(b"after!", 0).unwrap();
-        assert_eq!(
-            task_broker
-                .handle(
-                    Request::PotentiallyDirty {
-                        handle,
-                        range: ByteRange::new(0, 6).unwrap(),
-                    },
-                    None,
-                )
-                .response,
-            Response::Success
-        );
-        Ok(())
-    });
-    let controller = LocalController {
-        runtime: LocalRuntime {
-            socket: directory.path().join("unused.sock"),
-            token: "token".to_string(),
-        },
+    let controller = LocalController::start_worker(
+        test_runtime(directory.path()),
         broker,
-        shutdown,
-        tasks,
-    };
+        move |mut receiver| async move {
+            receiver.changed().await?;
+            plaintext.write_all_at(b"after!", 0).unwrap();
+            assert_eq!(
+                task_broker
+                    .handle(
+                        Request::PotentiallyDirty {
+                            handle,
+                            range: ByteRange::new(0, 6).unwrap(),
+                        },
+                        None,
+                    )
+                    .response,
+                Response::Success
+            );
+            Ok(())
+        },
+    )
+    .unwrap();
 
     controller.shutdown().await.unwrap();
 
@@ -730,9 +730,7 @@ async fn controller_rejects_wrong_tokens_versions_and_unexpected_descriptors() {
 async fn controller_failure_reporting_distinguishes_task_outcomes() {
     let root = tempfile::tempdir().unwrap();
 
-    let mut successful = JoinSet::new();
-    successful.spawn(async { Ok(()) });
-    let mut controller = idle_controller(root.path(), successful);
+    let mut controller = idle_controller(root.path(), || Ok(()));
     assert!(
         controller
             .wait_failure()
@@ -741,26 +739,17 @@ async fn controller_failure_reporting_distinguishes_task_outcomes() {
             .contains("stopped unexpectedly")
     );
 
-    let mut failed = JoinSet::new();
-    failed.spawn(async { anyhow::bail!("server error") });
-    let mut controller = idle_controller(root.path(), failed);
+    let mut controller = idle_controller(root.path(), || anyhow::bail!("server error"));
     assert!(
         format!("{:#}", controller.wait_failure().await).contains("local filesystem broker failed")
     );
 
-    let mut panicked = JoinSet::new();
-    panicked.spawn(async {
-        panic!("server panic");
-        #[allow(unreachable_code)]
-        Ok(())
-    });
-    let mut controller = idle_controller(root.path(), panicked);
+    let mut controller = idle_controller(root.path(), || panic!("server panic"));
     assert!(
         format!("{:#}", controller.wait_failure().await)
             .contains("local filesystem broker task failed")
     );
 
-    let mut controller = idle_controller(root.path(), JoinSet::new());
     assert!(
         controller
             .wait_failure()
@@ -773,9 +762,7 @@ async fn controller_failure_reporting_distinguishes_task_outcomes() {
 #[tokio::test]
 async fn shutdown_reports_service_errors_and_drop_removes_the_socket() {
     let root = tempfile::tempdir().unwrap();
-    let mut tasks = JoinSet::new();
-    tasks.spawn(async { anyhow::bail!("shutdown failure") });
-    let controller = idle_controller(root.path(), tasks);
+    let controller = idle_controller(root.path(), || anyhow::bail!("shutdown failure"));
     assert!(
         controller
             .shutdown()

@@ -458,6 +458,50 @@ async fn python_descriptor_writes_are_persisted_on_normal_exit() {
 
 #[cfg(target_os = "macos")]
 #[tokio::test]
+async fn dropping_an_encrypted_child_publishes_shared_mapping_writes_before_reopen() {
+    use tokio::io::AsyncBufReadExt;
+    let directory = tempfile::tempdir().unwrap();
+    let config = sandbox_config_in(directory.path().join("sandbox"));
+    let source = directory.path().join("source");
+    std::fs::create_dir(&source).unwrap();
+    std::fs::write(source.join("content"), b"old").unwrap();
+    {
+        let script = "import mmap,time; f=open('content','r+b'); m=mmap.mmap(f.fileno(),3); m[:]=b'new'; print('ready',flush=True); time.sleep(60)";
+        let child = Sandbox::new(config.clone(), NoopCallback)
+            .spawn(
+                SandboxCommand::new(python3())
+                    .args(["-c", script])
+                    .current_dir(&source)
+                    .stdout(std::process::Stdio::piped()),
+            )
+            .await
+            .unwrap();
+        // SDK callers can move a public pipe out and let the child fall out of scope.
+        let mut output = tokio::io::BufReader::new(child.stdout.unwrap()).lines();
+        let ready = tokio::time::timeout(sandbox_lifecycle_timeout(10), output.next_line())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(ready.as_deref(), Some("ready"));
+    }
+
+    let verified = Sandbox::new(config, NoopCallback)
+        .run(
+            SandboxCommand::new(python3())
+                .args([
+                    "-c",
+                    "data=open('content','rb').read(); assert data == b'new', data",
+                ])
+                .current_dir(&source),
+        )
+        .await
+        .unwrap();
+    assert!(verified.status().success());
+    assert_eq!(std::fs::read(source.join("content")).unwrap(), b"old");
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
 async fn exec_persists_open_encrypted_descriptors_before_replacing_the_process() {
     let directory = std::env::temp_dir().join(format!(
         "agora-sandbox-exec-writeback-test-{}",
