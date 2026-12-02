@@ -231,6 +231,10 @@ pub(in crate::daemon) struct CommandInvocation<H> {
 }
 
 impl<H> CommandInvocation<H> {
+    pub(super) fn handler(&self) -> &H {
+        &self.handler
+    }
+
     pub(in crate::daemon) fn into_parts(self) -> (H, CommandArguments) {
         (self.handler, self.arguments)
     }

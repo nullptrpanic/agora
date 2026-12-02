@@ -29,16 +29,21 @@ pub(super) struct CommandRuntime {
     replies: replay::CommandReplies,
 }
 
+impl CommandResolution<CommandHandler> {
+    pub(super) fn is_control(&self) -> bool {
+        match self {
+            Self::Invocation(invocation) => invocation.handler().is_control(),
+            Self::Reply(_) => true,
+            Self::AgentInput => false,
+        }
+    }
+}
+
 impl CommandRuntime {
-    pub(super) fn is_control(&self, input: &ChannelTaskInput) -> bool {
-        let resolution = match input {
+    pub(super) fn resolve(&self, input: &ChannelTaskInput) -> CommandResolution<CommandHandler> {
+        match input {
             ChannelTaskInput::Message(content) => self.registry.route_text(content.text()),
             ChannelTaskInput::Command(request) => self.registry.route_structured(request),
-        };
-        match resolution {
-            CommandResolution::Invocation(invocation) => invocation.into_parts().0.is_control(),
-            CommandResolution::Reply(_) => true,
-            CommandResolution::AgentInput => false,
         }
     }
 
@@ -77,8 +82,15 @@ impl CommandRuntime {
         agents: &[ConfiguredAgent],
         input: &ChannelTaskInput,
     ) -> Result<CommandOutcome> {
-        self.handle_admitted(channel, session_id, agents, input, None, Default::default())
-            .await
+        self.handle_admitted(
+            channel,
+            session_id,
+            agents,
+            (self.resolve(input), input),
+            None,
+            Default::default(),
+        )
+        .await
     }
 
     pub(super) async fn handle_admitted(
@@ -86,28 +98,25 @@ impl CommandRuntime {
         channel: &ChannelIdentity,
         session_id: &str,
         agents: &[ConfiguredAgent],
-        input: &ChannelTaskInput,
+        (resolution, input): (CommandResolution<CommandHandler>, &ChannelTaskInput),
         task_id: Option<&str>,
         admission: super::RouteAdmission,
     ) -> Result<CommandOutcome> {
-        let (resolution, context) = match input {
-            ChannelTaskInput::Message(content) => (
-                self.registry.route_text(content.text()),
-                CommandContext::text(channel.clone(), session_id, agents.to_vec())
-                    .with_message(content.clone()),
-            ),
-            ChannelTaskInput::Command(request) => (
-                self.registry.route_structured(request),
-                CommandContext::structured(channel.clone(), session_id, agents.to_vec()),
-            ),
-        };
-
         match resolution {
             CommandResolution::AgentInput => Ok(CommandOutcome::PassThrough),
             CommandResolution::Reply(reply) => {
                 Ok(CommandOutcome::Reply(Some(ChannelReply::new(reply))))
             }
             CommandResolution::Invocation(invocation) => {
+                let context = match input {
+                    ChannelTaskInput::Message(content) => {
+                        CommandContext::text(channel.clone(), session_id, agents.to_vec())
+                            .with_message(content.clone())
+                    }
+                    ChannelTaskInput::Command(_) => {
+                        CommandContext::structured(channel.clone(), session_id, agents.to_vec())
+                    }
+                };
                 let (handler, arguments) = invocation.into_parts();
                 if handler.is_mutation()
                     && let Some(task_id) = task_id

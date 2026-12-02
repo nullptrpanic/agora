@@ -57,12 +57,13 @@ impl Daemon {
         C::Task: Send + Sync + 'static,
         C::Run: Send + Sync + 'static,
     {
+        let resolution = commands.resolve(task.input());
         Self::route_channel_task_admitted(
             channel,
             agents,
             dispatcher,
             commands,
-            task,
+            (task, resolution),
             runs,
             &Default::default(),
         )

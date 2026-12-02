@@ -572,8 +572,8 @@ impl Daemon {
                             drop(receipt);
                             continue;
                         }
-                        let is_control = commands.is_control(task.input());
-                        let slots = if is_control { &control_slots } else { &task_slots };
+                        let resolution = commands.resolve(task.input());
+                        let slots = if resolution.is_control() { &control_slots } else { &task_slots };
                         let task_slot = match slots.try_acquire() {
                             Ok(task_slot) => task_slot,
                             Err(TryAcquireError::NoPermits) => {
@@ -626,7 +626,7 @@ impl Daemon {
                                     &task_agents,
                                     &task_dispatcher,
                                     &task_commands,
-                                    task,
+                                    (task, resolution),
                                     &mut agent_runs,
                                     &admission,
                                 )
@@ -701,7 +701,7 @@ impl Daemon {
         agents: &[ConfiguredAgent],
         dispatcher: &AgentDispatcher,
         commands: &CommandRuntime,
-        task: C::Task,
+        (task, resolution): (C::Task, command::CommandResolution<command::CommandHandler>),
         runs: &mut JoinSet<Result<()>>,
         admission: &RouteAdmission,
     ) -> Result<()>
@@ -715,7 +715,7 @@ impl Daemon {
                 &channel.identity(),
                 task.session_id(),
                 agents,
-                task.input(),
+                (resolution, task.input()),
                 Some(task.task_id()),
                 admission.clone(),
             )
