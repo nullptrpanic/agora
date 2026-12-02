@@ -49,7 +49,11 @@ impl Serialize for BrokenValue {
 #[test]
 fn logger_macros_are_available_from_logger_module() {
     let writer = SharedWriter::new();
-    agora_core::logger::init(writer.clone(), agora_core::logger::LevelFilter::Debug).unwrap();
+    agora_core::logger::init(
+        io::BufWriter::new(writer.clone()),
+        agora_core::logger::LevelFilter::Debug,
+    )
+    .unwrap();
 
     agora_core::logger::info!("node started");
     agora_core::logger::debug!("run {}", 1);

@@ -130,7 +130,11 @@ impl<W: Send + Write> log::Log for JLogger<W> {
         }
     }
 
-    fn flush(&self) {}
+    fn flush(&self) {
+        if let Ok(mut writer) = self.writer.lock() {
+            let _ = writer.flush();
+        }
+    }
 }
 
 pub fn init(writer: impl Write + Send + 'static, level: LevelFilter) -> io::Result<()> {
