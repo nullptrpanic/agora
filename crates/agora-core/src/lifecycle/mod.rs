@@ -45,37 +45,15 @@ impl ShutdownGuard {
                 biased;
                 reason = shutdown::wait_for_shutdown() => (reason, None),
                 result = &mut signal => match result {
-                    Ok(signal) => {
-                        let reason = ShutdownReason::Signal {
-                            signal: signal.number(),
-                        };
-                        self.shutdown(reason.clone());
-                        (reason, None)
-                    }
-                    Err(err) => {
-                        let reason = ShutdownReason::Failed {
-                            error: err.to_string(),
-                        };
-                        self.shutdown(reason.clone());
-                        (reason, Some(err.into()))
-                    }
+                    Ok(signal) => (ShutdownReason::Signal { signal: signal.number() }, None),
+                    Err(err) => (ShutdownReason::Failed { error: err.to_string() }, Some(err.into())),
                 },
                 result = &mut process => match result {
-                    Ok(()) => {
-                        let reason = ShutdownReason::Normal;
-                        self.shutdown(reason.clone());
-                        (reason, None)
-                    }
-                    Err(err) => {
-                        let reason = ShutdownReason::Failed {
-                            error: err.to_string(),
-                        };
-                        self.shutdown(reason.clone());
-                        (reason, Some(err))
-                    }
+                    Ok(()) => (ShutdownReason::Normal, None),
+                    Err(err) => (ShutdownReason::Failed { error: err.to_string() }, Some(err)),
                 },
             };
-            shutdown(reason).await;
+            shutdown(self.shutdown_or_existing(reason)).await;
             lifecycle_error
         };
 

@@ -62,7 +62,7 @@ impl ShutdownRegistry {
         }
         state.reason = Some(reason);
         drop(state);
-        self.requested.notify_one();
+        self.requested.notify_waiters();
         true
     }
 
@@ -109,6 +109,18 @@ impl ShutdownGuard {
         let guard = Arc::new(Self);
         *instance = Arc::downgrade(&guard);
         guard
+    }
+
+    pub(super) fn shutdown_or_existing(&self, reason: ShutdownReason) -> ShutdownReason {
+        if self.shutdown(reason.clone()) {
+            reason
+        } else {
+            registry()
+                .state()
+                .reason
+                .clone()
+                .unwrap_or(ShutdownReason::Normal)
+        }
     }
 
     pub fn shutdown(&self, reason: ShutdownReason) -> bool {
