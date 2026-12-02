@@ -2018,13 +2018,7 @@ async fn broker_cleanup_and_path_helpers_cover_file_directory_and_cross_root_cas
 
 #[test]
 fn close_on_exec_reports_an_invalid_descriptor() {
-    use std::os::fd::AsRawFd as _;
-
-    let file = std::mem::ManuallyDrop::new(std::fs::File::open("/dev/null").unwrap());
-    let descriptor = file.as_raw_fd();
-    assert_eq!(unsafe { libc::close(descriptor) }, 0);
-
-    let error = set_close_on_exec(&file).unwrap_err();
+    let error = set_close_on_exec(-1).unwrap_err();
 
     assert_eq!(error.errno(), libc::EBADF);
     assert!(

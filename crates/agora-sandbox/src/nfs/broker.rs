@@ -634,7 +634,7 @@ where
         std::fs::remove_file(temporary.path())
             .map_err(|error| storage_io("failed to unlink anonymous remote file", error))?;
         let retained = temporary.into_file();
-        set_close_on_exec(&application)?;
+        set_close_on_exec(application.as_raw_fd())?;
         let replay = application
             .try_clone()
             .map_err(|error| storage_io("failed to retain remote descriptor", error))?;
@@ -691,7 +691,7 @@ where
             .map_err(|error| storage_io("failed to open remote directory anchor", error))?;
         std::fs::remove_dir(&physical)
             .map_err(|error| storage_io("failed to unlink remote directory anchor", error))?;
-        set_close_on_exec(&application)?;
+        set_close_on_exec(application.as_raw_fd())?;
         let replay = application
             .try_clone()
             .map_err(|error| storage_io("failed to retain remote directory descriptor", error))?;
@@ -2056,8 +2056,7 @@ where
     }
 }
 
-fn set_close_on_exec(file: &File) -> StorageResult<()> {
-    let descriptor = file.as_raw_fd();
+fn set_close_on_exec(descriptor: std::os::fd::RawFd) -> StorageResult<()> {
     let flags = unsafe { libc::fcntl(descriptor, libc::F_GETFD) };
     if flags < 0 || unsafe { libc::fcntl(descriptor, libc::F_SETFD, flags | libc::FD_CLOEXEC) } < 0
     {
